@@ -47,18 +47,18 @@ jobs:
           # ecs
           aws ecs list-clusters --region "$R" > out/ecs/clusters.json 2>&1 || true
           for c in $(python3 -c "import json;print(' '.join(json.load(open('out/ecs/clusters.json')).get('clusterArns',[])))" 2>/dev/null); do
-            n=$(basename "$c")
+            n=$(basename "$c" | tr : _)
             aws ecs describe-clusters --clusters "$c" --region "$R" > out/ecs/cluster_$n.json 2>&1 || true
             aws ecs list-services --cluster "$c" --region "$R" > out/ecs/services_$n.json 2>&1 || true
             aws ecs list-tasks --cluster "$c" --region "$R" > out/ecs/tasks_$n.json 2>&1 || true
             for s in $(python3 -c "import json;print(' '.join(json.load(open('out/ecs/services_$n.json')).get('serviceArns',[])))" 2>/dev/null); do
-              sn=$(basename "$s")
+              sn=$(basename "$s" | tr : _)
               aws ecs describe-services --cluster "$c" --services "$s" --region "$R" > out/ecs/service_${sn}.json 2>&1 || true
             done
           done
           aws ecs list-task-definitions --sort DESC --region "$R" > out/ecs/tds.json 2>&1 || true
           for td in $(python3 -c "import json;print(' '.join(json.load(open('out/ecs/tds.json')).get('taskDefinitionArns',[])))" 2>/dev/null); do
-            n=$(basename "$td")
+            n=$(basename "$td" | tr : _)
             aws ecs describe-task-definition --task-definition "$td" --region "$R" > out/ecs/td_$n.json 2>&1 || true
           done
 
@@ -92,7 +92,7 @@ jobs:
 
           # ssm
           for pn in /circini/testing/lease /circini/business-hours/lease; do
-            fn=$(echo "$pn" | tr '/' '_')
+            fn=$(echo "$pn" | tr '/' '_' | tr : _)
             aws ssm get-parameter --name "$pn" --with-decryption --region "$R" > out/ssm/$fn.json 2>&1 || true
           done
 
@@ -112,7 +112,7 @@ jobs:
           # cloudformation
           aws cloudformation list-stacks --region "$R" > out/cfn/stacks.json 2>&1 || true
           for st in $(python3 -c "import json;print(' '.join(s['StackName'] for s in json.load(open('out/cfn/stacks.json')).get('StackSummaries',[])))" 2>/dev/null); do
-            aws cloudformation describe-stacks --stack-name "$st" --region "$R" > out/cfn/stack_$st.json 2>&1 || true
+            stn=$(echo "$st" | tr : _); aws cloudformation describe-stacks --stack-name "$st" --region "$R" > out/cfn/stack_$stn.json 2>&1 || true
           done
 
           # iam
